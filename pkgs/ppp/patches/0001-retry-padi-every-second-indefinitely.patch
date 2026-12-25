@@ -1,0 +1,135 @@
+--- ppp.orig/pppd/plugins/pppoe/discovery.c
++++ ppp/pppd/plugins/pppoe/discovery.c
+@@ -366,7 +366,8 @@
+ 
+     packet.length = htons(plen);
+ 
+-    sendPacket(conn, conn->discoverySocket, &packet, (int) (plen + HDR_SIZE));
++    if (sendPacket(conn, conn->discoverySocket, &packet, (int) (plen + HDR_SIZE)) < 0)
++        if (conn->padiForever) conn->error = 1;
+ }
+ 
+ /**********************************************************************
+@@ -405,6 +406,8 @@
+     expire_at.tv_sec += timeout;
+ 
+     do {
++        if (signaled(SIGTERM) || !time_left(&tv, &expire_at))
++            return;
+ 	if (BPF_BUFFER_IS_EMPTY) {
+ 	    if (!time_left(&tv, &expire_at))
+ 		return;		/* Timed out */
+@@ -418,15 +421,21 @@
+ 	    }
+ 	    if (r < 0) {
+ 		error("select (waitForPADO): %m");
++                if (conn->padiForever) conn->error = 1;
+ 		return;
+ 	    }
+ 	    if (r == 0)
+ 		return;		/* Timed out */
+ 	}
+ 
+-	conn->error = 0;
++        if (!conn->padiForever) conn->error = 0;
+ 	/* Get the packet */
+-	receivePacket(conn->discoverySocket, &packet, &len);
++        if (receivePacket(conn->discoverySocket, &packet, &len) < 0) {
++            if (conn->padiForever) conn->error = 1;
++            return;
++        }
++        if (len < HDR_SIZE)
++            continue;
+ 
+ 	/* Check length */
+ 	if (ntohs(packet.length) + HDR_SIZE > len) {
+@@ -453,10 +462,19 @@
+ 		warn("Ignoring PADO packet from wrong MAC address");
+ 		continue;
+ 	    }
++            pc.acNameOK = conn->acName ? 0 : 1;
++            pc.serviceNameOK = conn->serviceName ? 0 : 1;
++            pc.seenACName = pc.seenServiceName = 0;
++            if (conn->discoveryState != STATE_RECEIVED_PADO) {
++                conn->cookie.type = conn->cookie.length = 0;
++                conn->relayId.type = conn->relayId.length = 0;
++            }
+ 	    if (parsePacket(&packet, parsePADOTags, &pc) < 0)
+ 		continue;
+-	    if (conn->error)
+-		continue;
++            if (conn->error) {
++                if (conn->padiForever) return;
++                continue;
++            }
+ 	    if (!pc.seenACName) {
+ 		error("Ignoring PADO packet with no AC-Name tag");
+ 		continue;
+@@ -672,11 +690,13 @@
+ discovery1(PPPoEConnection *conn, int waitWholeTimeoutForPADO)
+ {
+     int padiAttempts = 0;
+-    int timeout = conn->discoveryTimeout;
++    int timeout = conn->padiForever ? 1 : conn->discoveryTimeout;
+ 
+     do {
+-	padiAttempts++;
+-	if (signaled(SIGTERM) || padiAttempts > conn->discoveryAttempts) {
++        if (!conn->padiForever)
++            padiAttempts++;
++        if (signaled(SIGTERM) ||
++            (conn->padiForever ? conn->error : padiAttempts > conn->discoveryAttempts)) {
+ 	    warn("Timeout waiting for PADO packets");
+ 	    close(conn->discoverySocket);
+ 	    conn->discoverySocket = -1;
+@@ -684,9 +704,11 @@
+ 	}
+ 	sendPADI(conn);
+ 	conn->discoveryState = STATE_SENT_PADI;
+-	waitForPADO(conn, timeout, waitWholeTimeoutForPADO);
++        if (!conn->padiForever || !conn->error)
++            waitForPADO(conn, timeout, waitWholeTimeoutForPADO);
+ 
+-	timeout *= 2;
++        if (!conn->padiForever)
++            timeout *= 2;
+     } while (conn->discoveryState == STATE_SENT_PADI);
+ }
+ 
+--- ppp.orig/pppd/plugins/pppoe/plugin.c
++++ ppp/pppd/plugins/pppoe/plugin.c
+@@ -66,6 +66,7 @@
+ static char *pppoe_host_uniq;
+ static int pppoe_padi_timeout = PADI_TIMEOUT;
+ static int pppoe_padi_attempts = MAX_PADI_ATTEMPTS;
++static bool pppoe_padi_forever;
+ static char devnam[MAXNAMELEN];
+ 
+ static int PPPoEDevnameHook(char *cmd, char **argv, int doit);
+@@ -100,6 +101,8 @@
+       "Initial timeout for discovery packets in seconds" },
+     { "pppoe-padi-attempts", o_int, &pppoe_padi_attempts,
+       "Number of discovery attempts" },
++    { "pppoe-padi-forever", o_bool, &pppoe_padi_forever,
++      "Retry PADI every second indefinitely until PADO", 1 },
+     { NULL }
+ };
+ int (*OldDevnameHook)(char *cmd, char **argv, int doit) = NULL;
+@@ -471,6 +474,7 @@
+     ccp_allowoptions[0].bsd_compress = 0;
+     ccp_wantoptions[0].bsd_compress = 0;
+ 
++    conn->padiForever = pppoe_padi_forever;
+     conn->discoveryTimeout = pppoe_padi_timeout;
+     conn->discoveryAttempts = pppoe_padi_attempts;
+ }
+--- ppp.orig/pppd/plugins/pppoe/pppoe.h
++++ ppp/pppd/plugins/pppoe/pppoe.h
+@@ -235,6 +235,7 @@
+     int error;			/* Error packet received */
+     int discoveryTimeout;       /* Timeout for discovery packets */
+     int discoveryAttempts;      /* Number of discovery attempts */
++    int padiForever;             /* Opt-in unlimited one-second PADI retries */
+     int seenMaxPayload;
+     int storedmtu;		/* Stored MTU */
+     int storedmru;		/* Stored MRU */

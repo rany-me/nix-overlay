@@ -1,0 +1,144 @@
+--- anope.orig/src/CMakeLists.txt
++++ anope/src/CMakeLists.txt
+@@ -91,6 +91,14 @@
+ endif(WIN32)
+ # Building the Anope executable requires the version.h header to be generated
+ add_dependencies(${PROGRAM_NAME} headers)
++
++option(USE_SYSTEMD "Enable systemd readiness and watchdog notifications" OFF)
++if(USE_SYSTEMD)
++  find_package(PkgConfig REQUIRED)
++  pkg_check_modules(SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
++  target_link_libraries(${PROGRAM_NAME} PkgConfig::SYSTEMD)
++  target_compile_definitions(${PROGRAM_NAME} PRIVATE HAVE_SYSTEMD)
++endif()
+ # Also require the language files if we have gettext
+ if(GETTEXT_FOUND)
+   add_dependencies(${PROGRAM_NAME} language)
+--- anope.orig/src/main.cpp
++++ anope/src/main.cpp
+@@ -16,6 +16,10 @@
+ #include "socketengine.h"
+ #include "uplink.h"
+ 
++#ifdef HAVE_SYSTEMD
++#include <systemd/sd-daemon.h>
++#endif
++
+ #ifndef _WIN32
+ #include <limits.h>
+ #else
+@@ -159,6 +163,11 @@
+ 	UpdateTimer updateTimer(Config->GetBlock("options")->Get<time_t>("updatetimeout", "5m"));
+ 	ExpireTimer expireTimer(Config->GetBlock("options")->Get<time_t>("expiretimeout", "30m"));
+ 
++#ifdef HAVE_SYSTEMD
++	const bool watchdog = Anope::NoFork && sd_watchdog_enabled(0, NULL) > 0;
++	time_t last_watchdog = 0;
++#endif
++
+ 	/*** Main loop. ***/
+ 	while (!Anope::Quitting)
+ 	{
+@@ -171,6 +180,20 @@
+ 			last_check = Anope::CurTime;
+ 		}
+ 
++#ifdef HAVE_SYSTEMD
++		if (watchdog && last_watchdog != Anope::CurTime)
++		{
++			if (sd_notify(0, "WATCHDOG=1") < 0)
++			{
++				Anope::QuitReason = "Unable to notify systemd watchdog";
++				Anope::ReturnValue = EXIT_FAILURE;
++				Anope::Quitting = true;
++				break;
++			}
++			last_watchdog = Anope::CurTime;
++		}
++#endif
++
+ 		/* Process the socket engine */
+ 		SocketEngine::Process();
+ 
+@@ -178,6 +201,11 @@
+ 			Anope::HandleSignal();
+ 	}
+ 
++#ifdef HAVE_SYSTEMD
++	if (Anope::NoFork)
++		sd_notify(0, "STOPPING=1");
++#endif
++
+ 	if (Anope::Restarting)
+ 	{
+ 		FOREACH_MOD(OnRestart, ());
+--- anope.orig/src/servers.cpp
++++ anope/src/servers.cpp
+@@ -19,6 +19,12 @@
+ #include "config.h"
+ #include "channels.h"
+ 
++#ifdef HAVE_SYSTEMD
++#include <systemd/sd-daemon.h>
++
++static bool systemd_ready = false;
++#endif
++
+ /* Anope */
+ Server *Me = NULL;
+ 
+@@ -137,6 +143,11 @@
+ 
+ Server::~Server()
+ {
++#ifdef HAVE_SYSTEMD
++	if (systemd_ready && this == Servers::GetUplink())
++		Me->Unsync();
++#endif
++
+ 	Log(this, "quit") << "quit from " << (this->uplink ? this->uplink->GetName() : "no uplink") << " for " << this->quit_reason;
+ 
+ 	for (user_map::const_iterator it = UserListByNick.begin(); it != UserListByNick.end(); ++it)
+@@ -286,6 +297,20 @@
+ 
+ 		FOREACH_MOD(OnUplinkSync, (this));
+ 
++#ifdef HAVE_SYSTEMD
++		if (Anope::NoFork && !Anope::Quitting)
++		{
++			int result = sd_notify(0, "READY=1");
++			systemd_ready = result > 0;
++			if (result < 0)
++			{
++				Anope::QuitReason = "Unable to notify systemd of uplink synchronization";
++				Anope::ReturnValue = EXIT_FAILURE;
++				Anope::Quitting = true;
++			}
++		}
++#endif
++
+ 		if (!Anope::NoFork)
+ 		{
+ 			Log(LOG_TERMINAL) << "Successfully linked, launching into background...";
+@@ -302,6 +327,20 @@
+ void Server::Unsync()
+ {
+ 	syncing = true;
++#ifdef HAVE_SYSTEMD
++	if (this == Me && systemd_ready)
++	{
++		// Readiness cannot be revoked: restart before announcing a new uplink.
++		systemd_ready = false;
++		sd_notify(0, "STOPPING=1");
++		if (!Anope::Quitting)
++		{
++			Anope::QuitReason = "Uplink synchronization lost";
++			Anope::ReturnValue = EXIT_FAILURE;
++			Anope::Quitting = true;
++		}
++	}
++#endif
+ }
+ 
+ bool Server::IsULined() const

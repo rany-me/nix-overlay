@@ -1,0 +1,187 @@
+--- ppp.orig/pppd/plugins/pppoe/discovery.c
++++ ppp/pppd/plugins/pppoe/discovery.c
+@@ -582,7 +582,8 @@
+     }
+ 
+     packet.length = htons(plen);
+-    sendPacket(conn, conn->discoverySocket, &packet, (int) (plen + HDR_SIZE));
++    if (sendPacket(conn, conn->discoverySocket, &packet, (int) (plen + HDR_SIZE)) < 0)
++        if (conn->connectTimeout) conn->error = 1;
+ }
+ 
+ /**********************************************************************
+@@ -612,8 +613,10 @@
+     }
+     expire_at.tv_sec += timeout;
+ 
+-    conn->error = 0;
++    if (!conn->connectTimeout) conn->error = 0;
+     do {
++        if (signaled(SIGTERM) || !time_left(&tv, &expire_at))
++            return;
+ 	if (BPF_BUFFER_IS_EMPTY) {
+ 	    if (!time_left(&tv, &expire_at))
+ 		return;		/* Timed out */
+@@ -627,6 +630,7 @@
+ 	    }
+ 	    if (r < 0) {
+ 		error("select (waitForPADS): %m");
++                if (conn->connectTimeout) conn->error = 1;
+ 		return;
+ 	    }
+ 	    if (r == 0)
+@@ -634,7 +638,12 @@
+ 	}
+ 
+ 	/* Get the packet */
+-	receivePacket(conn->discoverySocket, &packet, &len);
++        if (receivePacket(conn->discoverySocket, &packet, &len) < 0) {
++            if (conn->connectTimeout) conn->error = 1;
++            return;
++        }
++        if (len < HDR_SIZE)
++            continue;
+ 
+ 	/* Check length */
+ 	if (ntohs(packet.length) + HDR_SIZE > len) {
+@@ -674,6 +683,8 @@
+     /* RFC 2516 says session id MUST NOT be zero or 0xFFFF */
+     if (ntohs(conn->session) == 0 || ntohs(conn->session) == 0xFFFF) {
+ 	error("Access concentrator used a session value of %x -- the AC is violating RFC 2516", (unsigned int) ntohs(conn->session));
++        if (conn->connectTimeout) conn->error = 1;
++        if (conn->connectTimeout) conn->discoveryState = STATE_SENT_PADR;
+     }
+ }
+ 
+@@ -724,12 +735,21 @@
+ void
+ discovery2(PPPoEConnection *conn)
+ {
++    struct timeval deadline, remaining;
+     int padrAttempts = 0;
+     int timeout = conn->discoveryTimeout;
++    if (conn->connectTimeout) {
++        if (get_time(&deadline) < 0)
++            return;
++        deadline.tv_sec += conn->connectTimeout;
++    }
+ 
+     do {
+-	padrAttempts++;
+-	if (signaled(SIGTERM) || padrAttempts > conn->discoveryAttempts) {
++        if (!conn->connectTimeout)
++            padrAttempts++;
++        if (signaled(SIGTERM) ||
++            (conn->connectTimeout ? conn->error || !time_left(&remaining, &deadline)
++                                  : padrAttempts > conn->discoveryAttempts)) {
+ 	    warn("Timeout waiting for PADS packets");
+ 	    close(conn->discoverySocket);
+ 	    conn->discoverySocket = -1;
+@@ -737,8 +757,13 @@
+ 	}
+ 	sendPADR(conn);
+ 	conn->discoveryState = STATE_SENT_PADR;
+-	waitForPADS(conn, timeout);
+-	timeout *= 2;
++        if (conn->connectTimeout) {
++            if (!conn->error)
++                waitForPADS(conn, 1);
++        } else {
++            waitForPADS(conn, timeout);
++            timeout *= 2;
++        }
+     } while (conn->discoveryState == STATE_SENT_PADR);
+ 
+     if (!conn->seenMaxPayload) {
+--- ppp.orig/pppd/plugins/pppoe/plugin.c
++++ ppp/pppd/plugins/pppoe/plugin.c
+@@ -67,6 +67,8 @@
+ static int pppoe_padi_timeout = PADI_TIMEOUT;
+ static int pppoe_padi_attempts = MAX_PADI_ATTEMPTS;
+ static bool pppoe_padi_forever;
++static int pppoe_connect_timeout;
++static int negotiation_started;
+ static char devnam[MAXNAMELEN];
+ 
+ static int PPPoEDevnameHook(char *cmd, char **argv, int doit);
+@@ -103,11 +105,38 @@
+       "Number of discovery attempts" },
+     { "pppoe-padi-forever", o_bool, &pppoe_padi_forever,
+       "Retry PADI every second indefinitely until PADO", 1 },
++    { "pppoe-connect-timeout", o_int, &pppoe_connect_timeout,
++      "PADS and PPP negotiation timeout in seconds (0: upstream behavior)",
++      OPT_LLIMIT, NULL, 0, 0 },
+     { NULL }
+ };
+ int (*OldDevnameHook)(char *cmd, char **argv, int doit) = NULL;
+ static PPPoEConnection *conn = NULL;
+ 
++/* Bound the complete PPP negotiation; incoming traffic cannot extend it. */
++static void
++negotiationTimeout(void *arg)
++{
++    lcp_close(0, "PPPoE negotiation timed out");
++}
++
++static void
++negotiationPhase(void *ctx, int phase)
++{
++    if (!pppoe_connect_timeout) return;
++    if (phase == PHASE_ESTABLISH) {
++        ppp_untimeout(negotiationTimeout, NULL);
++        /* Re-establishing LCP must reconnect with a fresh PPPoE connection. */
++        ppp_timeout(negotiationTimeout, NULL,
++                    negotiation_started ? 0 : pppoe_connect_timeout, 0);
++        negotiation_started = 1;
++    } else if (phase == PHASE_RUNNING || phase == PHASE_TERMINATE ||
++               phase == PHASE_DISCONNECT || phase == PHASE_DEAD ||
++               phase == PHASE_HOLDOFF) {
++        ppp_untimeout(negotiationTimeout, NULL);
++    }
++}
++
+ /**********************************************************************
+  * %FUNCTION: PPPOEInitDevice
+  * %ARGUMENTS:
+@@ -182,6 +211,7 @@
+     if (lcp_wantoptions[0].mru > ifr.ifr_mtu - TOTAL_OVERHEAD)
+ 	lcp_wantoptions[0].mru = conn->mru = ifr.ifr_mtu - TOTAL_OVERHEAD;
+ 
++    negotiation_started = 0;
+     if (pppoe_host_uniq) {
+ 	if (!parseHostUniq(pppoe_host_uniq, &conn->hostUniq))
+ 	    fatal("Illegal value for pppoe-host-uniq option");
+@@ -301,6 +331,7 @@
+ {
+     struct sockaddr_pppox sp;
+ 
++    ppp_untimeout(negotiationTimeout, NULL);
+     sp.sa_family = AF_PPPOX;
+     sp.sa_protocol = PX_PROTO_OE;
+     sp.sa_addr.pppoe.sid = 0;
+@@ -426,6 +457,7 @@
+     }
+ 
+     ppp_add_options(Options);
++    ppp_add_notify(NF_PHASE_CHANGE, negotiationPhase, NULL);
+ 
+     info("PPPoE plugin from pppd %s", PPPD_VERSION);
+ }
+@@ -474,6 +506,7 @@
+     ccp_allowoptions[0].bsd_compress = 0;
+     ccp_wantoptions[0].bsd_compress = 0;
+ 
++    conn->connectTimeout = pppoe_connect_timeout;
+     conn->padiForever = pppoe_padi_forever;
+     conn->discoveryTimeout = pppoe_padi_timeout;
+     conn->discoveryAttempts = pppoe_padi_attempts;
+--- ppp.orig/pppd/plugins/pppoe/pppoe.h
++++ ppp/pppd/plugins/pppoe/pppoe.h
+@@ -235,6 +235,7 @@
+     int error;			/* Error packet received */
+     int discoveryTimeout;       /* Timeout for discovery packets */
+     int discoveryAttempts;      /* Number of discovery attempts */
++    int connectTimeout;          /* Opt-in PADS deadline; zero uses upstream retries */
+     int padiForever;             /* Opt-in unlimited one-second PADI retries */
+     int seenMaxPayload;
+     int storedmtu;		/* Stored MTU */

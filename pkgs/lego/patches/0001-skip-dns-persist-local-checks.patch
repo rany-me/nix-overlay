@@ -1,0 +1,13 @@
+--- lego.orig/challenge/dnspersist01/dns_persist_challenge.go
++++ lego/challenge/dnspersist01/dns_persist_challenge.go
+@@ -67,6 +67,10 @@
+ 		return err
+ 	}
+ 
++	// The record is provisioned once, out of band. Skip the local lookup and
++	// propagation wait; the CA's own check is the one that counts.
++	return c.validate(ctx, c.core, domain, chlng)
++
+ 	accountURI := chlng.AccountURI
+ 
+ 	if accountURI == "" {

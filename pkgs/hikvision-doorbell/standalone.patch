@@ -1,0 +1,29 @@
+diff --git a/hikvision-doorbell/src/main.py b/hikvision-doorbell/src/main.py
+index b4edbc7..ebaad9c 100644
+--- a/hikvision-doorbell/src/main.py
++++ b/hikvision-doorbell/src/main.py
+@@ -57 +57 @@ async def main():
+-        config_file = "/data/options.json"
++        config_file = os.environ["CONFIG_FILE_PATH"]
+@@ -160,3 +160 @@ async def main():
+-        logger.error("Configuration error: {}", e)
+-
+-        traceback.print_exc()
++        logger.error("Invalid Hikvision configuration; check the private configuration file")
+@@ -167 +165 @@ async def main():
+-    logger.add(sys.stdout, colorize=True, level=config.system.log_level.value)
++    logger.add(sys.stdout, colorize=False, level=config.system.log_level.value)
+@@ -237 +235 @@ async def main():
+-    input_task = asyncio.create_task(input_reader.loop_forever(), name="Input reader")
++    input_task = asyncio.create_task(asyncio.Event().wait(), name="Input reader")
+diff --git a/hikvision-doorbell/src/sdk/utils.py b/hikvision-doorbell/src/sdk/utils.py
+index d538448..f1af21c 100644
+--- a/hikvision-doorbell/src/sdk/utils.py
++++ b/hikvision-doorbell/src/sdk/utils.py
+@@ -57,0 +58 @@ def loadSDK() -> CDLL:
++    hcnetsdk_path = os.environ["HIKVISION_SDK_LIBRARY"]
+@@ -58,0 +60,4 @@ def loadSDK() -> CDLL:
++    # The SDK resolves its component plugins relative to its configured directory.
++    sdk_path = create_string_buffer(os.path.dirname(hcnetsdk_path).encode(), 384)
++    if not lib.NET_DVR_SetSDKInitCfg(2, sdk_path):
++        raise RuntimeError("Unable to configure SDK component directory")

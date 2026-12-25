@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: nix flake check --print-build-logs
+
+  cache:
+    uses: rany-me/nix-cache-ghcr/.github/workflows/publish.yml@main
+    permissions:
+      contents: read
+      packages: write
+    with:
+      # The Hikvision SDK is proprietary and must not be redistributed.
+      exclude: hikvision-doorbell
+    secrets:
+      NIX_SIGNING_KEY: ${{ secrets.NIX_SIGNING_KEY }}
+    # Runs of one cache take turns, so none deletes what another counts on.
+    concurrency:
+      group: nix-cache-${{ github.ref }}
