@@ -67,7 +67,7 @@ not published to the cache. It also needs `allowUnfree`.
 patches in `pkgs/<name>/patches` and refreshes them after a flake update. They apply
 in file name order, after Nixpkgs' own; name them `NNNN-description.patch`.
 
-`nix fmt` formats, `nix flake check` checks the formatting. `git add` new files
+`nix fmt` formats; `nix flake check` checks the formatting. `git add` new files
 first, or the flake does not see them. A package added to
 [pkgs/default.nix](pkgs/default.nix) is built and cached without further setup. If
 its licence forbids redistribution, add it to `exclude` in

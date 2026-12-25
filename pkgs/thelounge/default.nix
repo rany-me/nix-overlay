@@ -77,7 +77,7 @@ stdenv.mkDerivation (finalAttrs: {
     runHook postBuild
   '';
 
-  # `npm prune` doesn't work and/or hangs for whatever reason.
+  # `npm prune` fails or hangs, so Yarn reinstalls without the dev dependencies.
   preInstall = ''
     yarn install --offline --frozen-lockfile --ignore-platform --ignore-scripts --no-progress --non-interactive --production
     patchShebangs node_modules
@@ -87,7 +87,7 @@ stdenv.mkDerivation (finalAttrs: {
 
   dontNpmPrune = true;
 
-  # Takes way, way, way too long.
+  # Stripping node_modules takes too long.
   dontStrip = true;
 
   passthru.tests = nixosTests.thelounge;
