@@ -19,7 +19,7 @@ in
 
   ppp-pppoe = patched "ppp" { } prev.ppp;
 
-  # Security updates not yet in the pinned nixpkgs. Samba 4.25.4 refuses to
+  # Security updates not yet in the pinned nixpkgs. This Samba refuses to
   # configure against the pin's older talloc and tevent.
   talloc = prev.talloc.overrideAttrs {
     version = "2.6.0";
